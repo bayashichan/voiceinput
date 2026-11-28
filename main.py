@@ -177,6 +177,7 @@ class _LevelMeter:
     def open(self, indices: "list[int]") -> "dict[int, str]":
         """Start a stream per device index; return {index: error} for failures."""
         errors: "dict[int, str]" = {}
+        _ensure_com()
         for idx in indices:
             try:
                 stream = sd.InputStream(
@@ -228,6 +229,25 @@ def _device_samplerate(index: "int | None") -> int:
     except Exception as e:
         _log(f"_device_samplerate({index!r}): {type(e).__name__}: {e}")
     return SAMPLE_RATE
+
+
+def _ensure_com() -> None:
+    """Initialise COM on the calling thread (idempotent) before opening a stream.
+
+    WASAPI streams are COM objects, but PortAudio only initialises COM on the
+    thread that ran Pa_Initialize. A WASAPI stream opened on any other thread —
+    e.g. the short-lived thread _start_recording runs on — fails at start with
+    paUnanticipatedHostError, and the host error text attached to it is a
+    stale, unrelated WDM-KS message ("WdmSyncIoctl ... GLE = 0x00000490").
+    MTA, so the stream does not depend on the opening thread staying alive.
+    On an STA thread (the tk thread) this returns RPC_E_CHANGED_MODE, which is
+    fine: COM is initialised either way. Never uninitialised — the stream
+    outlives the call.
+    """
+    try:
+        ctypes.windll.ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
+    except Exception:
+        pass
 
 
 # Fallback sample rate only. We record at the device's *native* rate (queried
@@ -668,6 +688,7 @@ class AudioRecorder:
             _log(f"AudioRecorder: mic {self._device!r} not found — using system default")
         rate = _device_samplerate(index)
 
+        _ensure_com()  # start() runs on a fresh worker thread
         self._stream = sd.InputStream(
             samplerate=rate,
             channels=CHANNELS,

@@ -40,6 +40,11 @@ def _refresh_audio() -> None:
 
     Uses a lock so concurrent calls from the device-monitor thread and the
     tkinter thread cannot interleave sd._terminate() / sd._initialize() calls.
+
+    Note: some WASAPI devices (e.g. iPhone earphone mics reporting non-standard
+    sample rates) can trigger a C-level PortAudio crash during Pa_Initialize().
+    This cannot be caught by Python's try/except; callers should ensure no
+    recording or processing is active before calling this function.
     """
     with _AUDIO_LOCK:
         try:
@@ -47,12 +52,81 @@ def _refresh_audio() -> None:
             sd._initialize()
         except Exception as e:
             _log(f"PortAudio refresh error: {e}")
+            # Attempt recovery — if _terminate left PortAudio uninitialized,
+            # _initialize here restores it so subsequent calls work.
+            try:
+                sd._initialize()
+            except Exception:
+                pass
 
 
+def _wasapi_hostapi_index() -> "int | None":
+    """Return the PortAudio host-API index for WASAPI, or None if unavailable."""
+    try:
+        hostapis = sd.query_hostapis()
+    except Exception:
+        return None
+    return next((i for i, h in enumerate(hostapis) if "WASAPI" in h["name"]), None)
+
+
+def _resolve_input_device(name: "str | None") -> "int | None":
+    """Resolve a saved microphone *name* to its current PortAudio index.
+
+    PortAudio re-numbers devices on every hot-plug and on every _refresh_audio()
+    (sd._terminate/_initialize), so a stored integer index drifts to point at a
+    different — possibly non-input — device. Storing the name and resolving it
+    fresh at stream-open time is stable across renumbering, and auto-recovers
+    when a device is unplugged and replugged.
+
+    Returns None for "system default" (name falsy) or when the named device is
+    not currently present, in which case the caller should fall back to the
+    default input device.
+    """
+    if not name:
+        return None
+    try:
+        devs = sd.query_devices()
+    except Exception:
+        return None
+    wasapi_idx = _wasapi_hostapi_index()
+    # Prefer an exact WASAPI match (WASAPI lists each physical device once).
+    for i, d in enumerate(devs):
+        if (d["max_input_channels"] > 0 and d["name"] == name
+                and (wasapi_idx is None or d["hostapi"] == wasapi_idx)):
+            return i
+    # Fall back to an exact name match under any host API.
+    for i, d in enumerate(devs):
+        if d["max_input_channels"] > 0 and d["name"] == name:
+            return i
+    return None
+
+
+def _device_samplerate(index: "int | None") -> int:
+    """Native sample rate of an input device (or the default input device).
+
+    WASAPI shared-mode streams must use the device mixer rate; this returns it
+    so AudioRecorder opens the stream at a rate the device actually accepts.
+    """
+    try:
+        info = sd.query_devices(index, kind="input")
+        rate = int(round(info["default_samplerate"]))
+        if rate > 0:
+            return rate
+    except Exception as e:
+        _log(f"_device_samplerate({index!r}): {type(e).__name__}: {e}")
+    return SAMPLE_RATE
+
+
+# Fallback sample rate only. We record at the device's *native* rate (queried
+# at stream-open time) because WASAPI shared mode rejects any rate that differs
+# from the device mixer format (typically 48000) with PaErrorCode -9997. Groq
+# Whisper accepts any sample rate, so there is no need to force 16 kHz here.
 SAMPLE_RATE = 16000
 CHANNELS = 1
 DTYPE = "int16"
 WHISPER_MODEL_DEFAULT = "whisper-large-v3-turbo"
+# Groq chat model used to refine/format the transcription with a custom prompt.
+REFINE_MODEL_DEFAULT = "llama-3.3-70b-versatile"
 
 # ---- Logging ----
 
@@ -95,6 +169,16 @@ TRAY_COLORS = {
 ENV_PATH = Path(__file__).parent / ".env"
 STARTUP_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 STARTUP_REG_NAME = "VoiceInput"
+
+# Refinement prompt is stored in its own file (not .env) because it may contain
+# newlines, which the line-based .env format cannot represent.
+REFINE_PROMPT_FILE = Path(__file__).parent / "refine_prompt.txt"
+REFINE_PROMPT_DEFAULT = (
+    "あなたは日本語の音声入力を整える校正者です。次のテキストを、意味を変えずに"
+    "自然な日本語へ整えてください。フィラー（えー・あの・えっと等）や言い淀み・"
+    "不要な繰り返しを取り除き、適切な句読点を補ってください。説明や前置きは一切付けず、"
+    "整えた本文だけを出力してください。"
+)
 
 
 # ---- .env helpers ----
@@ -146,6 +230,60 @@ def _unregister_startup() -> None:
         winreg.CloseKey(k)
     except OSError:
         pass
+
+
+# ---- Recording-failure diagnosis (shown to the user as a toast) ----
+#
+# When Windows' microphone privacy switches are off, EVERY capture device fails
+# to open with an opaque host error (MME error 1 / DirectSound E_FAIL / WASAPI
+# -9996), and the user only sees the tray icon turn orange. Reading the consent
+# store lets us name the real cause and point at the right settings page.
+
+MIC_CONSENT_KEY = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+
+
+def _mic_access_denied() -> bool:
+    """True if a Windows privacy switch is blocking microphone access for this app."""
+    if not _HAS_WINREG:
+        return False
+    for root, key in (
+        (winreg.HKEY_LOCAL_MACHINE, MIC_CONSENT_KEY),                    # device-wide
+        (winreg.HKEY_CURRENT_USER,  MIC_CONSENT_KEY),                    # this user's apps
+        (winreg.HKEY_CURRENT_USER,  MIC_CONSENT_KEY + r"\NonPackaged"),  # desktop apps
+    ):
+        try:
+            with winreg.OpenKey(root, key) as k:
+                if winreg.QueryValueEx(k, "Value")[0] == "Deny":
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def _describe_mic_failure(exc: Exception) -> "tuple[str, str, str | None]":
+    """Map a recording-start exception to (headline, advice, settings URI or None)."""
+    if _mic_access_denied():
+        return (
+            "マイクへのアクセスが Windows で拒否されています",
+            "設定 → プライバシーとセキュリティ → マイク で、\n"
+            "マイクへのアクセスに関するスイッチをすべてオンにしてください。",
+            "ms-settings:privacy-microphone",
+        )
+    try:
+        sd.query_devices(kind="input")
+    except Exception:
+        return (
+            "マイクが見つかりません",
+            "マイクが接続・有効になっているか確認してください。",
+            "ms-settings:sound",
+        )
+    return (
+        "マイクを開けませんでした",
+        f"{type(exc).__name__}: {exc}\n\n"
+        "他のアプリがマイクを使用中でないか確認するか、\n"
+        "トレイ → Microphone... で別のマイクを選んでください。",
+        None,
+    )
 
 
 # ---- SendInput for Ctrl+V paste (bypasses keyboard library entirely) ----
@@ -390,10 +528,13 @@ class AppState:
 
 
 class AudioRecorder:
-    def __init__(self, device: int | None = None):
+    def __init__(self, device: "str | None" = None):
+        # _device is a device NAME (str) or None for the system default — never
+        # a raw PortAudio index, which is unstable across hot-plug events.
         self._device = device
         self._chunks: collections.deque = collections.deque()
         self._stream: sd.InputStream | None = None
+        self._samplerate: int = SAMPLE_RATE   # actual rate of the open stream
 
     def start(self):
         # Close any orphaned stream left over from an aborted recording
@@ -405,15 +546,26 @@ class AudioRecorder:
                 pass
             self._stream = None
         self._chunks.clear()
+
+        # Resolve the saved name → current index, then open at the device's
+        # native rate. Falling back to None (system default) keeps recording
+        # working even if the chosen mic is currently unplugged.
+        index = _resolve_input_device(self._device)
+        if self._device and index is None:
+            _log(f"AudioRecorder: mic {self._device!r} not found — using system default")
+        rate = _device_samplerate(index)
+
         self._stream = sd.InputStream(
-            samplerate=SAMPLE_RATE,
+            samplerate=rate,
             channels=CHANNELS,
             dtype=DTYPE,
             callback=self._callback,
             blocksize=BLOCKSIZE,
-            device=self._device,
+            device=index,
         )
         self._stream.start()
+        # Record the rate PortAudio actually granted for the WAV header / duration.
+        self._samplerate = int(round(self._stream.samplerate))
 
     def _callback(self, indata, frames, time_info, status):
         if status:
@@ -431,12 +583,12 @@ class AudioRecorder:
         with wave.open(buf, "wb") as wf:
             wf.setnchannels(CHANNELS)
             wf.setsampwidth(2)
-            wf.setframerate(SAMPLE_RATE)
+            wf.setframerate(self._samplerate)
             wf.writeframes(audio_data.tobytes())
         return buf.getvalue()
 
     def estimate_duration(self) -> float:
-        return len(self._chunks) * BLOCKSIZE / SAMPLE_RATE
+        return len(self._chunks) * BLOCKSIZE / self._samplerate
 
 
 class GroqTranscriber:
@@ -453,6 +605,29 @@ class GroqTranscriber:
             response_format="text",
         )
         return response.strip() if isinstance(response, str) else response.text.strip()
+
+
+class GroqRefiner:
+    """Post-process a transcription through a Groq chat model with a user prompt.
+
+    The user's prompt is sent as the system message (the instruction) and the
+    raw transcription as the user message. Output is the cleaned-up text only.
+    """
+
+    def __init__(self, api_key: str, model: str = REFINE_MODEL_DEFAULT):
+        self._client = groq.Groq(api_key=api_key, timeout=30.0)
+        self._model = model
+
+    def refine(self, text: str, prompt: str) -> str:
+        response = self._client.chat.completions.create(
+            model=self._model,
+            messages=[
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": text},
+            ],
+            temperature=0.3,
+        )
+        return (response.choices[0].message.content or "").strip()
 
 
 def _set_foreground(hwnd: int) -> None:
@@ -474,6 +649,33 @@ def _set_foreground(hwnd: int) -> None:
     user32.SetForegroundWindow(hwnd)
     if attached:
         user32.AttachThreadInput(fg_tid, cur_tid, False)
+
+
+def _focus_tk_window(win: "tk.Toplevel") -> None:
+    """Give a tk dialog real OS keyboard focus.
+
+    The tk root lives in a background thread, so Windows silently ignores
+    focus_force()/SetForegroundWindow() (the same foreground-lock restriction
+    that _set_foreground works around for pasting). Without this the dialog
+    appears on top and accepts mouse clicks but never receives keystrokes — so
+    its Entry/Text fields cannot be typed into. We grab the dialog's top-level
+    HWND and route it through _set_foreground, then re-assert tk focus (which
+    Tk delegates to the toplevel's focus child, i.e. the field we focus_set()).
+    """
+    try:
+        win.update_idletasks()
+        GA_ROOT = 2
+        hwnd = ctypes.windll.user32.GetAncestor(win.winfo_id(), GA_ROOT)
+        if hwnd:
+            _set_foreground(hwnd)
+        win.lift()
+        # Route focus to the input field the dialog registered (win._focus_target),
+        # not the bare toplevel — otherwise keystrokes land on the toplevel and are
+        # silently dropped. Click-only dialogs leave it unset and focus the window.
+        target = getattr(win, "_focus_target", None) or win
+        target.focus_force()
+    except Exception as e:
+        _log(f"_focus_tk_window: {type(e).__name__}: {e}")
 
 
 class PasteHandler:
@@ -501,6 +703,7 @@ class SettingsManager:
         self._app = app
         self._q: queue.Queue = queue.Queue()
         self._root: "tk.Tk | None" = None
+        self._error_toast: "tk.Toplevel | None" = None
         if _HAS_TK:
             threading.Thread(target=self._run_tk, daemon=True).start()
 
@@ -541,10 +744,46 @@ class SettingsManager:
         win.resizable(False, False)
         win.attributes("-topmost", True)
         tk.Label(win, text="新しいマイクが接続されました", font=("", 10, "bold"), padx=16, pady=10).pack()
-        tk.Label(win, text=names, padx=16, pady=(0, 4)).pack()
-        tk.Label(win, text="トレイ → Microphone... で選択できます", fg="gray", padx=16, pady=(0, 10)).pack()
+        tk.Label(win, text=names, padx=16).pack(pady=(0, 4))
+        tk.Label(win, text="トレイ → Microphone... で選択できます", fg="gray", padx=16).pack(pady=(0, 10))
         _center(win)
         win.after(6000, win.destroy)
+
+    def show_error_toast(self, title: str, message: str, settings_uri: "str | None" = None) -> None:
+        self._schedule(lambda: self._do_error_toast(title, message, settings_uri))
+
+    def _do_error_toast(self, title: str, message: str, settings_uri: "str | None") -> None:
+        if not self._root:
+            return
+        # Replace rather than stack: repeated hotkey presses would otherwise pile
+        # up one toast per failed attempt.
+        if self._error_toast is not None:
+            try:
+                self._error_toast.destroy()
+            except Exception:
+                pass
+        win = tk.Toplevel(self._root)
+        self._error_toast = win
+        win.title("Voice Input — 録音エラー")
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+        tk.Label(win, text=title, font=("", 10, "bold"), fg="#CC3300", padx=16, pady=10).pack()
+        tk.Label(win, text=message, justify="left", wraplength=440, padx=16).pack(pady=(0, 8))
+
+        bf = tk.Frame(win)
+        bf.pack(pady=(0, 12))
+        if settings_uri:
+            def open_settings():
+                try:
+                    os.startfile(settings_uri)
+                except OSError as e:
+                    _log(f"Could not open {settings_uri}: {e}")
+                win.destroy()
+
+            tk.Button(bf, text="設定を開く", width=12, command=open_settings).pack(side="left", padx=4)
+        tk.Button(bf, text="閉じる", width=9, command=win.destroy).pack(side="left", padx=4)
+        _center(win)
+        win.after(15000, win.destroy)
 
     def show_mic_dialog(self, icon=None, item=None):
         self._schedule(self._do_mic)
@@ -555,6 +794,9 @@ class SettingsManager:
     def show_startup_dialog(self, icon=None, item=None):
         self._schedule(self._do_startup)
 
+    def show_refine_dialog(self, icon=None, item=None):
+        self._schedule(self._do_refine)
+
     # ---- dialogs ----
 
     def _make_win(self, title: str) -> "tk.Toplevel":
@@ -564,6 +806,10 @@ class SettingsManager:
         win.attributes("-topmost", True)
         win.grab_set()
         win.focus_force()
+        # focus_force() alone is ignored by Windows because the tk root runs in
+        # a background thread that doesn't own the foreground lock. Re-assert OS
+        # foreground once the dialog is realized so its fields accept keystrokes.
+        win.after(50, lambda: _focus_tk_window(win))
         return win
 
     def _do_mic(self) -> None:
@@ -585,20 +831,22 @@ class SettingsManager:
         win = self._make_win("Microphone Settings")
         tk.Label(win, text="Select microphone:", anchor="w", padx=16, pady=10).pack(fill="x")
 
-        var = tk.IntVar(value=-1 if self._app._recorder._device is None else self._app._recorder._device)
+        # Selection is keyed by device NAME (stable across hot-plug renumbering);
+        # "" is the sentinel for the system default.
+        var = tk.StringVar(value=self._app._recorder._device or "")
 
         f = tk.Frame(win, padx=24)
         f.pack(fill="x", pady=(0, 8))
-        tk.Radiobutton(f, text="System default", variable=var, value=-1).pack(anchor="w")
+        tk.Radiobutton(f, text="System default", variable=var, value="").pack(anchor="w")
         for idx, name in inputs:
-            tk.Radiobutton(f, text=f"[{idx}]  {name}", variable=var, value=idx).pack(anchor="w")
+            tk.Radiobutton(f, text=f"[{idx}]  {name}", variable=var, value=name).pack(anchor="w")
 
         bf = tk.Frame(win)
         bf.pack(pady=(4, 12))
 
         def ok():
             v = var.get()
-            self._app._apply_mic(None if v == -1 else v)
+            self._app._apply_mic(v or None)
             win.destroy()
 
         tk.Button(bf, text="OK", width=9, command=ok).pack(side="left", padx=4)
@@ -632,6 +880,7 @@ class SettingsManager:
         tk.Button(bf, text="OK", width=9, command=ok).pack(side="left", padx=4)
         tk.Button(bf, text="Cancel", width=9, command=win.destroy).pack(side="left", padx=4)
         _center(win)
+        win._focus_target = entry   # picked up by _focus_tk_window after foregrounding
         entry.focus_set()
         entry.select_range(0, "end")
         win.wait_window()
@@ -659,6 +908,51 @@ class SettingsManager:
         _center(win)
         win.wait_window()
 
+    def _do_refine(self) -> None:
+        win = self._make_win("Refine Settings")
+
+        enabled_var = tk.BooleanVar(value=self._app._refine_enabled)
+        tk.Checkbutton(
+            win,
+            text="文字起こしをAIで整形する",
+            variable=enabled_var,
+            anchor="w", padx=16,
+        ).pack(fill="x", pady=(12, 4))
+
+        tk.Label(win, text="モデル:", anchor="w", padx=16).pack(fill="x")
+        model_entry = tk.Entry(win, width=40)
+        model_entry.insert(0, self._app._refine_model)
+        model_entry.pack(padx=16, pady=(0, 8), anchor="w")
+
+        tk.Label(win, text="プロンプト（整形の指示）:", anchor="w", padx=16).pack(fill="x")
+        text = tk.Text(win, width=56, height=9, wrap="word")
+        text.insert("1.0", self._app._refine_prompt)
+        text.pack(padx=16, pady=(0, 4))
+        tk.Label(
+            win,
+            text="例: 箇条書きにまとめて / 敬語のメール文面に整えて / 英語に翻訳して",
+            fg="gray", anchor="w", padx=16,
+        ).pack(fill="x")
+
+        bf = tk.Frame(win)
+        bf.pack(pady=(8, 12))
+
+        def ok():
+            prompt = text.get("1.0", "end").strip()
+            model = model_entry.get().strip()
+            if enabled_var.get() and not prompt:
+                messagebox.showerror("Error", "プロンプトを入力してください。", parent=win)
+                return
+            self._app._apply_refine(enabled_var.get(), prompt, model)
+            win.destroy()
+
+        tk.Button(bf, text="OK", width=9, command=ok).pack(side="left", padx=4)
+        tk.Button(bf, text="Cancel", width=9, command=win.destroy).pack(side="left", padx=4)
+        _center(win)
+        win._focus_target = text   # picked up by _focus_tk_window after foregrounding
+        text.focus_set()
+        win.wait_window()
+
 
 # ---- Tray icon ----
 
@@ -678,32 +972,102 @@ class VoiceInputApp:
         if not api_key:
             sys.exit("ERROR: GROQ_API_KEY not set. Copy .env.example to .env and add your key.")
 
+        self._api_key = api_key
         self._hotkey = os.environ.get("HOTKEY", "ctrl+space")
         model = os.environ.get("WHISPER_MODEL", WHISPER_MODEL_DEFAULT)
 
-        mic_raw = os.environ.get("MICROPHONE_INDEX", "").strip()
-        mic_index: int | None = None
-        try:
-            v = int(mic_raw)
-            if v >= 0:
-                mic_index = v
-        except (ValueError, TypeError):
-            pass
+        mic_name = self._load_mic_name()
+
+        # ---- refinement (optional LLM post-processing) ----
+        self._refine_model = os.environ.get("REFINE_MODEL", REFINE_MODEL_DEFAULT)
+        self._refine_enabled = os.environ.get("REFINE_ENABLED", "").strip().lower() in (
+            "1", "true", "yes", "on"
+        )
+        self._refine_prompt = self._load_refine_prompt()
 
         self._state = AppState()
-        self._recorder = AudioRecorder(device=mic_index)
+        self._recorder = AudioRecorder(device=mic_name)
         self._transcriber = GroqTranscriber(api_key=api_key, model=model)
+        self._refiner = GroqRefiner(api_key=api_key, model=self._refine_model)
         self._paste = PasteHandler()
         self._settings = SettingsManager(self)
         self._icon: pystray.Icon | None = None
         self._hotkey_listener: HotkeyListener | None = None
         self._hwnd: int = 0
 
+    @staticmethod
+    def _load_mic_name() -> "str | None":
+        """Resolve the saved microphone to a device name.
+
+        Prefers MICROPHONE_NAME. For backward compatibility, if only the legacy
+        MICROPHONE_INDEX is present and still resolves to a real input device,
+        migrate it to a name and persist it (one-time). A stale index that no
+        longer points at an input device is ignored → system default.
+        """
+        name = os.environ.get("MICROPHONE_NAME", "").strip()
+        if name:
+            return name
+
+        mic_raw = os.environ.get("MICROPHONE_INDEX", "").strip()
+        try:
+            idx = int(mic_raw)
+        except (ValueError, TypeError):
+            return None
+        if idx < 0:
+            return None
+        try:
+            info = sd.query_devices(idx, kind="input")
+            migrated = info["name"]
+        except Exception:
+            _log(f"Legacy MICROPHONE_INDEX={mic_raw} no longer valid — using system default")
+            return None
+        _update_env("MICROPHONE_NAME", migrated)
+        _log(f"Migrated MICROPHONE_INDEX={idx} → MICROPHONE_NAME={migrated!r}")
+        return migrated
+
+    @staticmethod
+    def _load_refine_prompt() -> str:
+        """Load the refinement prompt from refine_prompt.txt, or the default."""
+        try:
+            if REFINE_PROMPT_FILE.exists():
+                text = REFINE_PROMPT_FILE.read_text("utf-8").strip()
+                if text:
+                    return text
+        except Exception as e:
+            _log(f"Could not read {REFINE_PROMPT_FILE.name}: {type(e).__name__}: {e}")
+        return REFINE_PROMPT_DEFAULT
+
     # ---- live settings application ----
 
-    def _apply_mic(self, device: int | None) -> None:
+    def _apply_mic(self, device: "str | None") -> None:
         self._recorder._device = device
-        _update_env("MICROPHONE_INDEX", "" if device is None else str(device))
+        _update_env("MICROPHONE_NAME", device or "")
+
+    def _toggle_refine(self, icon=None, item=None) -> None:
+        """Tray toggle: enable/disable LLM refinement of the transcription."""
+        self._refine_enabled = not self._refine_enabled
+        _update_env("REFINE_ENABLED", "true" if self._refine_enabled else "false")
+        _log(f"Refine {'enabled' if self._refine_enabled else 'disabled'}")
+        if self._icon:
+            self._icon.update_menu()
+
+    def _apply_refine(self, enabled: bool, prompt: str, model: str) -> None:
+        """Persist refinement settings from the dialog and apply them live."""
+        self._refine_enabled = enabled
+        self._refine_prompt = prompt
+        if model and model != self._refine_model:
+            self._refine_model = model
+            self._refiner = GroqRefiner(api_key=self._api_key, model=model)
+        _update_env("REFINE_ENABLED", "true" if enabled else "false")
+        _update_env("REFINE_MODEL", self._refine_model)
+        try:
+            REFINE_PROMPT_FILE.write_text(prompt, "utf-8")
+        except Exception as e:
+            _log(f"Could not write {REFINE_PROMPT_FILE.name}: {type(e).__name__}: {e}")
+        _log(f"Refine settings updated (enabled={enabled} model={self._refine_model!r})")
+        if self._icon:
+            self._icon.menu = self._build_menu()
+            self._icon.update_menu()
 
     def _apply_hotkey(self, new_hotkey: str) -> None:
         """Stop the current HotkeyListener and start a new one for new_hotkey."""
@@ -773,6 +1137,9 @@ class VoiceInputApp:
             with self._state.lock:
                 self._state.is_recording = False
             self._set_icon_state("error")
+            title, message, settings_uri = _describe_mic_failure(e)
+            _log(f"Recording start failure cause: {title}")
+            self._settings.show_error_toast(title, message, settings_uri)
             return
         # Guard against an immediate second hotkey press that already set
         # is_recording back to False before we could start the stream.
@@ -781,6 +1148,24 @@ class VoiceInputApp:
                 self._recorder.stop()
                 self._set_icon_state("idle")
                 return
+
+    def _maybe_refine(self, text: str) -> str:
+        """Run the transcription through the LLM refiner if enabled.
+
+        Always fail-safe: on any error (or empty result) the original text is
+        returned so the user never loses their dictation.
+        """
+        if not (self._refine_enabled and self._refine_prompt.strip()):
+            return text
+        try:
+            refined = self._refiner.refine(text, self._refine_prompt)
+            if refined:
+                _log(f"Refine: {text!r} -> {refined!r}")
+                return refined
+            _log("Refine: empty result — keeping raw text")
+        except Exception as e:
+            _log(f"Refine failed ({type(e).__name__}: {e}) — keeping raw text")
+        return text
 
     def _stop_and_transcribe(self, hwnd: int = 0) -> None:
         # Entire body is guarded by try/finally so is_processing is ALWAYS
@@ -795,6 +1180,7 @@ class VoiceInputApp:
                 text = self._transcriber.transcribe(wav_bytes)
                 _log(f"Transcribe: result={text!r}")
                 if text:
+                    text = self._maybe_refine(text)
                     self._paste.paste_text(text, hwnd)
             else:
                 _log(f"Transcribe: skipped (too short)")
@@ -844,9 +1230,9 @@ class VoiceInputApp:
 
         while True:
             time.sleep(INTERVAL)
-            # Skip refresh while recording to avoid disrupting the active stream
+            # Skip refresh while recording OR processing to avoid disrupting audio state
             with self._state.lock:
-                if self._state.is_recording:
+                if self._state.is_recording or self._state.is_processing:
                     continue
             try:
                 _refresh_audio()
@@ -941,6 +1327,13 @@ class VoiceInputApp:
             pystray.MenuItem("Hotkey...",      self._settings.show_hotkey_dialog),
             pystray.MenuItem("Startup...",     self._settings.show_startup_dialog),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
+                "Refine with AI",
+                self._toggle_refine,
+                checked=lambda item: self._refine_enabled,
+            ),
+            pystray.MenuItem("Refine prompt...", self._settings.show_refine_dialog),
+            pystray.Menu.SEPARATOR,
             pystray.MenuItem("Quit", self._on_quit),
         )
 
@@ -954,11 +1347,18 @@ class VoiceInputApp:
     def run(self) -> None:
         _log(f"Voice Input starting — hotkey={self._hotkey!r} mic={self._recorder._device!r}")
 
-        try:
-            sd.query_devices(self._recorder._device, kind="input")
-        except sd.PortAudioError as e:
-            _log(f"FATAL: Microphone not found: {e}")
-            sys.exit(f"ERROR: Microphone not found: {e}")
+        # Mic is resolved by name at each recording start (see AudioRecorder.start),
+        # so we do NOT clear the saved name here: a currently-absent device may be
+        # plugged in later and will then resolve correctly. Just log what we see.
+        if self._recorder._device is not None:
+            idx = _resolve_input_device(self._recorder._device)
+            if idx is None:
+                _log(
+                    f"NOTE: saved mic {self._recorder._device!r} not present at startup "
+                    f"— will use system default until it reappears"
+                )
+            else:
+                _log(f"Saved mic {self._recorder._device!r} resolved to index {idx}")
 
         try:
             listener = HotkeyListener(self._hotkey, self._on_hotkey)

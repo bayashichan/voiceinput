@@ -2,6 +2,7 @@ import collections
 import ctypes
 import ctypes.wintypes
 import io
+import math
 import os
 import queue
 import re
@@ -32,7 +33,9 @@ try:
 except ImportError:
     _HAS_WINREG = False
 
-_AUDIO_LOCK = threading.Lock()
+# Re-entrant so a caller can hold it across _refresh_audio() + a device query
+# (or a check of the mic picker's open level-meter streams) as one atomic step.
+_AUDIO_LOCK = threading.RLock()
 
 
 def _refresh_audio() -> None:
@@ -99,6 +102,116 @@ def _resolve_input_device(name: "str | None") -> "int | None":
         if d["max_input_channels"] > 0 and d["name"] == name:
             return i
     return None
+
+
+def _list_input_devices() -> "list[tuple[int, str]]":
+    """Current input devices as (PortAudio index, name), one entry per mic.
+
+    WASAPI lists each Windows recording device exactly once under its full
+    name; MME truncates names to 31 chars and MME/DirectSound duplicate every
+    device, so other host APIs are used only when WASAPI is unavailable.
+    """
+    devs = sd.query_devices()
+    wasapi_idx = _wasapi_hostapi_index()
+    return [(i, d["name"]) for i, d in enumerate(devs)
+            if d["max_input_channels"] > 0
+            and (wasapi_idx is None or d["hostapi"] == wasapi_idx)]
+
+
+def _default_input_name() -> "str | None":
+    """Name of Windows' default recording device, as _list_input_devices names it."""
+    try:
+        wasapi_idx = _wasapi_hostapi_index()
+        if wasapi_idx is not None:
+            idx = sd.query_hostapis(wasapi_idx)["default_input_device"]
+        else:
+            idx = sd.default.device[0]
+        if idx is None or idx < 0:
+            return None
+        return sd.query_devices(idx)["name"]
+    except Exception:
+        return None
+
+
+# Windows names a mic after the audio chip or driver, not after what is plugged
+# in: wired iPhone EarPods in the 3.5 mm jack show up as "マイク (Realtek(R)
+# Audio)", and the laptop's own mic as "マイク配列 (…インテル® スマート・サウンド…)".
+# These rules turn the usual naming patterns into what the user sees on the
+# desk. First match wins, so the more specific patterns come first (e.g. a
+# "Microphone Array (Realtek)" is the built-in mic, not the jack).
+_MIC_KINDS: "tuple[tuple[tuple[str, ...], str], ...]" = (
+    (("ステレオ ミキサー", "stereo mix"),                         "PCの再生音（マイクではありません）"),
+    (("hands-free", "handsfree", "ハンズフリー", "bluetooth"),    "Bluetoothイヤホン・ヘッドセット"),
+    (("webcam", "web camera", "camera", "カメラ"),                "Webカメラのマイク"),
+    (("マイク配列", "microphone array", "mic array",
+      "内蔵", "internal", "built-in"),                            "PC内蔵マイク"),
+    (("usb",),                                                    "USBマイク"),
+    (("realtek", "high definition audio", "conexant", "smartaudio"),
+                                                                  "イヤホン端子のマイク（有線イヤホンなど）"),
+)
+
+
+def _mic_label(name: str) -> "str | None":
+    """Plain-language kind of mic for a device name, or None if unrecognised."""
+    low = name.lower()
+    for keys, label in _MIC_KINDS:
+        if any(k in low for k in keys):
+            return label
+    return None
+
+
+class _LevelMeter:
+    """Live input level of several mics at once, for the mic picker.
+
+    Opens one mono stream per device at its native rate. WASAPI shared mode
+    allows several streams on one device, so this coexists with a recording.
+    Audio callbacks only record the peak; the tk thread polls take() and draws.
+    Open/close under _AUDIO_LOCK: re-initialising PortAudio (_refresh_audio)
+    underneath open streams crashes in C.
+    """
+
+    def __init__(self) -> None:
+        self._streams: "list[sd.InputStream]" = []
+        self._peaks: "dict[int, float]" = {}
+
+    def open(self, indices: "list[int]") -> "dict[int, str]":
+        """Start a stream per device index; return {index: error} for failures."""
+        errors: "dict[int, str]" = {}
+        for idx in indices:
+            try:
+                stream = sd.InputStream(
+                    device=idx, channels=1, dtype="float32",
+                    samplerate=_device_samplerate(idx),
+                    callback=self._make_callback(idx),
+                )
+                stream.start()
+                self._streams.append(stream)
+            except Exception as e:
+                errors[idx] = f"{type(e).__name__}: {e}"
+        return errors
+
+    def _make_callback(self, idx: int):
+        def callback(indata, frames, time_info, status):
+            peak = float(np.abs(indata).max())
+            if peak > self._peaks.get(idx, 0.0):
+                self._peaks[idx] = peak
+        return callback
+
+    def take(self, idx: int) -> float:
+        """Peak since the last call, scaled 0..1 over -60..0 dBFS."""
+        peak = self._peaks.pop(idx, 0.0)
+        if peak <= 0.001:  # -60 dBFS
+            return 0.0
+        return min(1.0, 1.0 + 20 * math.log10(peak) / 60)
+
+    def close(self) -> None:
+        for stream in self._streams:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
+        self._streams.clear()
 
 
 def _device_samplerate(index: "int | None") -> int:
@@ -704,6 +817,10 @@ class SettingsManager:
         self._q: queue.Queue = queue.Queue()
         self._root: "tk.Tk | None" = None
         self._error_toast: "tk.Toplevel | None" = None
+        self._mic_win: "tk.Toplevel | None" = None
+        # True while the mic picker holds level-meter streams open. Read by the
+        # device monitor under _AUDIO_LOCK so it never re-inits PortAudio then.
+        self.meter_active = False
         if _HAS_TK:
             threading.Thread(target=self._run_tk, daemon=True).start()
 
@@ -733,10 +850,10 @@ class SettingsManager:
 
     # ---- tray menu entry points ----
 
-    def show_new_mic_toast(self, names: str) -> None:
+    def show_new_mic_toast(self, names: "list[str]") -> None:
         self._schedule(lambda: self._do_new_mic_toast(names))
 
-    def _do_new_mic_toast(self, names: str) -> None:
+    def _do_new_mic_toast(self, names: "list[str]") -> None:
         if not self._root:
             return
         win = tk.Toplevel(self._root)
@@ -744,10 +861,22 @@ class SettingsManager:
         win.resizable(False, False)
         win.attributes("-topmost", True)
         tk.Label(win, text="新しいマイクが接続されました", font=("", 10, "bold"), padx=16, pady=10).pack()
-        tk.Label(win, text=names, padx=16).pack(pady=(0, 4))
-        tk.Label(win, text="トレイ → Microphone... で選択できます", fg="gray", padx=16).pack(pady=(0, 10))
+        for name in names:
+            label = _mic_label(name)
+            if label:
+                tk.Label(win, text=label, font=("", 10, "bold"), padx=16).pack()
+            tk.Label(win, text=name, fg="gray40", padx=16).pack(pady=(0, 6))
+
+        def open_picker():
+            win.destroy()
+            self._schedule(self._do_mic)
+
+        bf = tk.Frame(win)
+        bf.pack(pady=(4, 12))
+        tk.Button(bf, text="マイクを選ぶ", width=12, command=open_picker).pack(side="left", padx=4)
+        tk.Button(bf, text="閉じる", width=9, command=win.destroy).pack(side="left", padx=4)
         _center(win)
-        win.after(6000, win.destroy)
+        win.after(10000, lambda: win.winfo_exists() and win.destroy())
 
     def show_error_toast(self, title: str, message: str, settings_uri: "str | None" = None) -> None:
         self._schedule(lambda: self._do_error_toast(title, message, settings_uri))
@@ -813,44 +942,142 @@ class SettingsManager:
         return win
 
     def _do_mic(self) -> None:
+        # One picker at a time: its meters own the device streams.
+        if self._mic_win is not None:
+            try:
+                self._mic_win.lift()
+                _focus_tk_window(self._mic_win)
+                return
+            except tk.TclError:
+                self._mic_win = None
+
+        state = self._app._state
+        with state.lock:
+            busy = state.is_recording or state.is_processing
         try:
             with _AUDIO_LOCK:
-                devs = sd.query_devices()
-                hostapis = sd.query_hostapis()
-            # WASAPI shows each physical device exactly once; fall back to all APIs if unavailable
-            wasapi_idx = next((i for i, h in enumerate(hostapis) if "WASAPI" in h["name"]), None)
-            if wasapi_idx is not None:
-                inputs = [(i, d["name"]) for i, d in enumerate(devs)
-                          if d["max_input_channels"] > 0 and d["hostapi"] == wasapi_idx]
-            else:
-                inputs = [(i, d["name"]) for i, d in enumerate(devs) if d["max_input_channels"] > 0]
+                # Re-scan so a mic plugged in a moment ago is listed without
+                # waiting for the device monitor. Skipped mid-recording, since
+                # re-initialising PortAudio would kill the open stream.
+                if not busy:
+                    _refresh_audio()
+                inputs = _list_input_devices()
+                default_name = _default_input_name()
         except Exception as e:
-            messagebox.showerror("Error", f"Cannot read audio devices:\n{e}")
+            messagebox.showerror("Voice Input", f"マイクの一覧を取得できませんでした:\n{e}")
             return
 
-        win = self._make_win("Microphone Settings")
-        tk.Label(win, text="Select microphone:", anchor="w", padx=16, pady=10).pack(fill="x")
+        METER_W, METER_H = 140, 12
+        win = self._make_win("Voice Input — マイクの設定")
+        self._mic_win = win
+        tk.Label(win, text="録音に使うマイクを選んでください", font=("", 10, "bold"),
+                 anchor="w", padx=16, pady=10).pack(fill="x")
+        tk.Label(win, text="声を出すと、その声を拾っているマイクのバーが動きます。",
+                 anchor="w", padx=16).pack(fill="x")
 
-        # Selection is keyed by device NAME (stable across hot-plug renumbering);
-        # "" is the sentinel for the system default.
-        var = tk.StringVar(value=self._app._recorder._device or "")
+        # Selection is keyed by device NAME (stable across hot-plug renumbering).
+        # The system default needs a non-empty sentinel: "" is Tk's default
+        # tristatevalue, which draws EVERY radio button as half-selected.
+        DEFAULT = "<system-default>"
+        saved = self._app._recorder._device or ""
+        var = tk.StringVar(value=saved or DEFAULT)
 
-        f = tk.Frame(win, padx=24)
-        f.pack(fill="x", pady=(0, 8))
-        tk.Radiobutton(f, text="System default", variable=var, value="").pack(anchor="w")
+        body = tk.Frame(win, padx=16, pady=8)
+        body.pack(fill="x")
+        body.columnconfigure(0, weight=1)
+        row = 0
+        bars: "dict[int, tuple[tk.Canvas, int]]" = {}
+
+        def add_row(value: str, title: str, sub: "str | None" = None,
+                    idx: "int | None" = None, note: "str | None" = None) -> None:
+            nonlocal row
+            tk.Radiobutton(body, text=title, variable=var, value=value, font=("", 10, "bold"),
+                           anchor="w").grid(row=row, column=0, sticky="w", pady=(8, 0))
+            if idx is not None:
+                cv = tk.Canvas(body, width=METER_W, height=METER_H, bg="#e4e4e4",
+                               highlightthickness=0)
+                cv.grid(row=row, column=1, sticky="e", padx=(12, 0), pady=(8, 0))
+                bars[idx] = (cv, cv.create_rectangle(0, 0, 0, METER_H, fill="#2e9d4f", width=0))
+            elif note:
+                tk.Label(body, text=note, fg="gray40").grid(row=row, column=1, sticky="e",
+                                                            padx=(12, 0), pady=(8, 0))
+            row += 1
+            if sub:
+                tk.Label(body, text=sub, fg="gray40", font=("", 8), anchor="w", justify="left",
+                         wraplength=360).grid(row=row, column=0, columnspan=2, sticky="w",
+                                              padx=(26, 0))
+                row += 1
+
+        default_label = (_mic_label(default_name) or default_name) if default_name else "なし"
+        add_row(DEFAULT, "Windowsの既定のマイクを使う", sub=f"いまは「{default_label}」")
+        names = {name for _, name in inputs}
         for idx, name in inputs:
-            tk.Radiobutton(f, text=f"[{idx}]  {name}", variable=var, value=name).pack(anchor="w")
+            label = _mic_label(name)
+            default_tag = "（Windowsの既定）" if name == default_name else ""
+            if label:
+                add_row(name, label, sub=f"{name}　{default_tag}".rstrip(), idx=idx)
+            else:  # unrecognised: the device name itself is the title
+                add_row(name, name, sub=default_tag or None, idx=idx)
+        if saved and saved not in names:
+            add_row(saved, "前回選んだマイク（いまは接続されていません）",
+                    sub=f"{saved}\n接続されていないあいだは Windowsの既定のマイクで録音します",
+                    note="未接続")
 
-        bf = tk.Frame(win)
-        bf.pack(pady=(4, 12))
+        tk.Label(win, justify="left", anchor="w", padx=16, fg="gray25", text=(
+            "・iPhoneなどの有線イヤホンは「イヤホン端子のマイク」として表示されます。\n"
+            "・一覧にないときは、挿し直してから「一覧を更新」を押してください。"
+        )).pack(fill="x", pady=(4, 0))
 
-        def ok():
-            v = var.get()
-            self._app._apply_mic(v or None)
+        meter = _LevelMeter()
+        job: "str | None" = None
+        shown = {idx: 0.0 for idx in bars}
+
+        def close() -> None:
+            nonlocal job
+            if job is not None:
+                win.after_cancel(job)
+                job = None
+            with _AUDIO_LOCK:
+                meter.close()
+                self.meter_active = False
+            self._mic_win = None
             win.destroy()
 
-        tk.Button(bf, text="OK", width=9, command=ok).pack(side="left", padx=4)
-        tk.Button(bf, text="Cancel", width=9, command=win.destroy).pack(side="left", padx=4)
+        def ok() -> None:
+            v = var.get()
+            self._app._apply_mic(None if v == DEFAULT else v)
+            close()
+
+        def rescan() -> None:
+            close()
+            self._schedule(self._do_mic)
+
+        def tick() -> None:
+            nonlocal job
+            for idx, (cv, bar) in bars.items():
+                level = max(meter.take(idx), shown[idx] * 0.8)  # fast attack, slow fall
+                shown[idx] = level
+                cv.coords(bar, 0, 0, round(METER_W * level), METER_H)
+            job = win.after(50, tick)
+
+        bf = tk.Frame(win, padx=16)
+        bf.pack(fill="x", pady=(10, 12))
+        tk.Button(bf, text="一覧を更新", width=11, command=rescan).pack(side="left")
+        tk.Button(bf, text="キャンセル", width=9, command=close).pack(side="right", padx=(4, 0))
+        tk.Button(bf, text="OK", width=9, command=ok).pack(side="right")
+        win.protocol("WM_DELETE_WINDOW", close)
+        win.bind("<Escape>", lambda e: close())
+        win.bind("<Return>", lambda e: ok())
+
+        with _AUDIO_LOCK:
+            self.meter_active = True
+            failed = meter.open(list(bars))
+        for idx, err in failed.items():
+            _log(f"Mic picker: level meter unavailable for {idx}: {err}")
+            cv, bar = bars.pop(idx)
+            cv.create_text(METER_W // 2, METER_H // 2, text="使用できません", fill="#CC3300",
+                           font=("", 8))
+        tick()
         _center(win)
         win.wait_window()
 
@@ -1042,6 +1269,15 @@ class VoiceInputApp:
     def _apply_mic(self, device: "str | None") -> None:
         self._recorder._device = device
         _update_env("MICROPHONE_NAME", device or "")
+        _log(f"Mic set to {device!r}")
+        if self._icon:
+            self._icon.update_menu()
+
+    def _mic_menu_text(self) -> str:
+        name = self._recorder._device
+        if not name:
+            return "Mic: Windowsの既定"
+        return f"Mic: {_mic_label(name) or name}"
 
     def _toggle_refine(self, icon=None, item=None) -> None:
         """Tray toggle: enable/disable LLM refinement of the transcription."""
@@ -1212,19 +1448,11 @@ class VoiceInputApp:
         """Poll for newly connected microphones every 5 s and notify the user."""
         INTERVAL = 5
 
-        def _wasapi_input_names() -> set[str]:
-            devs = sd.query_devices()
-            hostapis = sd.query_hostapis()
-            wasapi_idx = next((i for i, h in enumerate(hostapis) if "WASAPI" in h["name"]), None)
-            if wasapi_idx is not None:
-                return {d["name"] for d in devs
-                        if d["max_input_channels"] > 0 and d["hostapi"] == wasapi_idx}
-            return {d["name"] for d in devs if d["max_input_channels"] > 0}
-
         known: set[str] = set()
-        _refresh_audio()
         try:
-            known = _wasapi_input_names()
+            with _AUDIO_LOCK:
+                _refresh_audio()
+                known = {name for _, name in _list_input_devices()}
         except Exception:
             pass
 
@@ -1235,17 +1463,21 @@ class VoiceInputApp:
                 if self._state.is_recording or self._state.is_processing:
                     continue
             try:
-                _refresh_audio()
-                current = _wasapi_input_names()
+                with _AUDIO_LOCK:
+                    # The mic picker's level meters hold streams open; it
+                    # re-scans by itself, so leave PortAudio alone meanwhile.
+                    if self._settings.meter_active:
+                        continue
+                    _refresh_audio()
+                    current = {name for _, name in _list_input_devices()}
             except Exception as e:
                 _log(f"Device monitor: query_devices error: {e}")
                 continue
 
             added = current - known
             if added:
-                names = "\n".join(added)
                 _log(f"Device monitor: new mic detected: {', '.join(added)}")
-                self._settings.show_new_mic_toast(names)
+                self._settings.show_new_mic_toast(sorted(added))
             if current != known:
                 known = current
 
@@ -1322,6 +1554,7 @@ class VoiceInputApp:
             pystray.MenuItem("Voice Input", action=None, enabled=False),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(f"Hotkey: {hotkey}", action=None, enabled=False),
+            pystray.MenuItem(lambda item: self._mic_menu_text(), action=None, enabled=False),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Microphone...",  self._settings.show_mic_dialog),
             pystray.MenuItem("Hotkey...",      self._settings.show_hotkey_dialog),
